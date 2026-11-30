@@ -107,7 +107,7 @@
 <body>
 <aside id="panel">
   <h1>Sine <span>Lamp</span> Studio</h1>
-  <div class="sub">Sine-wave lamp shades for E27 · Prusa XL · STL / 3MF / OpenSCAD</div>
+  <div class="sub">Sine-wave &amp; harmonograph lamp shades for E27 · Prusa XL · STL / 3MF / OpenSCAD</div>
   <div id="ui"></div>
 </aside>
 <main id="view">
@@ -122,6 +122,7 @@
       <button type="button" data-v="print">Print layout</button>
     </div>
     <label class="chk"><input type="checkbox" id="ovMap"> Overhang map</label>
+    <label class="chk" id="curveLbl" style="display:none"><input type="checkbox" id="curveChk" checked> Curve</label>
     <label class="chk"><input type="checkbox" id="bulbChk" checked> Bulb</label>
     <label class="chk"><input type="checkbox" id="cutaway"> Cut-away</label>
     <label class="chk"><input type="checkbox" id="wire"> Wireframe</label>
@@ -212,7 +213,8 @@ function superformula(p, a) {
 }
 
 // Builds an evaluator r(θ, u) for the outer surface. Layer-dependent work is cached per u.
-function makeShape(P) {
+// env (optional): a harmonograph outline grid that replaces the vase profile.
+function makeShape(P, env) {
   const prof = profileFn(P);
   const pats = (P.patterns || []).filter(p => p.on);
   const sfMax = pats.map(p => {
@@ -221,9 +223,23 @@ function makeShape(P) {
     for (let k = 0; k < 2048; k++) mx = Math.max(mx, superformula(p, k * TAU / 2048));
     return mx || 1;
   });
+  function baseAt(u) {
+    if (!env) { const r0 = prof(u) * (1 + P.conic * (u - 0.5)); return () => r0; }
+    const NT = env.NT, E = env.r;
+    const zf = Math.min(env.NZ - 1, Math.max(0, u * P.height / env.dz));
+    const j0 = Math.min(env.NZ - 2, Math.floor(zf)), fz = zf - j0, row0 = j0 * NT, row1 = row0 + NT;
+    return (th) => {
+      let a = th / TAU * NT; a -= Math.floor(a / NT) * NT;
+      let i0 = Math.floor(a); const fa = a - i0; if (i0 >= NT) i0 = 0;
+      const i1 = i0 + 1 === NT ? 0 : i0 + 1;
+      const r0 = E[row0 + i0] + (E[row0 + i1] - E[row0 + i0]) * fa;
+      const r1 = E[row1 + i0] + (E[row1 + i1] - E[row1 + i0]) * fa;
+      return r0 + (r1 - r0) * fz;
+    };
+  }
   function layer(u) {
     return {
-      r0: prof(u) * (1 + P.conic * (u - 0.5)),
+      base: baseAt(u),
       act: pats.map((p, k) => ({
         p, type: p.type, e: envelope(p.fade, u), a: twistAngle(p, u),
         n: Math.max(1, Math.round(p.n || 1)), ph: (p.phase || 0) * Math.PI / 180, u, sfMax: sfMax[k],
@@ -254,9 +270,12 @@ function makeShape(P) {
         }
       }
     }
-    return L.r0 * f + add;
+    return L.base(th) * f + add;
   }
-  return { layer, radius, prof };
+  let bottomR;
+  if (env) { const b = baseAt(0); bottomR = 0; for (let k = 0; k < 72; k++) bottomR += b(k * TAU / 72) / 72; }
+  else bottomR = prof(0) * (1 - 0.5 * P.conic);
+  return { layer, radius, prof, bottomR };
 }
 
 // ---------- resample a (star-shaped) polygon to N rays from the axis ----------
@@ -464,13 +483,456 @@ function bulbRadiusAt(h) {
   return 0;
 }
 
+// =====================================================================
+// Harmonograph
+// =====================================================================
+// x and y are sums of damped sines, z is time (or its own damped sine).
+// LFOs modulate amplitude / frequency / phase / damping of any oscillator.
+// Frequency is integrated over time, so frequency modulation stays smooth.
+function harmonoCurve(G, n) {
+  n = Math.max(200, Math.round(n));
+  const T = Math.max(0.01, G.duration), dt = T / (n - 1);
+  const oscs = [];
+  (G.x || []).forEach((o, k) => oscs.push({ key: "x" + (k + 1), axis: 0, o }));
+  (G.y || []).forEach((o, k) => oscs.push({ key: "y" + (k + 1), axis: 1, o }));
+  if (G.zMode === "sine") oscs.push({ key: "z", axis: 2, o: G.z });
+  const lf = (G.lfos || []).filter(l => l.on && l.depth);
+  for (const s of oscs) s.m = { amp: [], freq: [], phase: [], damp: [] };
+  lf.forEach((l, li) => {
+    const [key, prop] = String(l.target).split(".");
+    const s = oscs.find(q => q.key === key);
+    if (s && s.m[prop]) s.m[prop].push(li);
+  });
+  const raw = new Float64Array(n * 4), acc = new Float64Array(oscs.length), lv = new Float64Array(lf.length);
+  const msum = (list) => { let a = 0; for (let q = 0; q < list.length; q++) a += lv[list[q]]; return a; };
+  for (let i = 0; i < n; i++) {
+    const t = i * dt;
+    for (let li = 0; li < lf.length; li++) lv[li] = lf[li].depth * Math.sin(TAU * lf[li].freq * t + lf[li].phase * Math.PI / 180);
+    let x = 0, y = 0, z = 0;
+    for (let si = 0; si < oscs.length; si++) {
+      const s = oscs[si], o = s.o;
+      if (!o || !o.on) continue;
+      const a = o.amp * (1 + msum(s.m.amp));
+      const f = o.freq * (1 + msum(s.m.freq));
+      const ph = o.phase * Math.PI / 180 + msum(s.m.phase) * Math.PI;
+      const d = Math.max(0, o.damp * (1 + msum(s.m.damp)));
+      const val = a * Math.sin(TAU * acc[si] + ph) * Math.exp(-d * t);
+      acc[si] += f * dt;
+      if (s.axis === 0) x += val; else if (s.axis === 1) y += val; else z += val;
+    }
+    if (G.zMode !== "sine") z = t;
+    raw[i * 4] = x; raw[i * 4 + 1] = y; raw[i * 4 + 2] = z; raw[i * 4 + 3] = t;
+  }
+  // extent of the whole curve; the cut box is given in % of it
+  const rb = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < n; i++) for (let a = 0; a < 3; a++) {
+    const v = raw[i * 4 + a]; if (v < rb[a]) rb[a] = v; if (v > rb[a + 3]) rb[a + 3] = v;
+  }
+  const bx = G.box || {};
+  const lim = (a, p0, p1) => {
+    const lo = Math.min(p0, p1) / 100, hi = Math.max(p0, p1) / 100, w = rb[a + 3] - rb[a], e = 1e-9 * (1 + Math.abs(w));
+    return [rb[a] + lo * w - e, rb[a] + hi * w + e];
+  };
+  const LX = lim(0, bx.x0 ?? 0, bx.x1 ?? 100), LY = lim(1, bx.y0 ?? 0, bx.y1 ?? 100), LZ = lim(2, bx.z0 ?? 0, bx.z1 ?? 100);
+  const tA = Math.min(G.tFrom, G.tTo) / 100 * T - 1e-9, tB = Math.max(G.tFrom, G.tTo) / 100 * T + 1e-9;
+  const sel = new Uint8Array(n);
+  const sb = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+  let selCount = 0;
+  for (let i = 0; i < n; i++) {
+    const x = raw[i * 4], y = raw[i * 4 + 1], z = raw[i * 4 + 2], t = raw[i * 4 + 3];
+    if (t < tA || t > tB || x < LX[0] || x > LX[1] || y < LY[0] || y > LY[1] || z < LZ[0] || z > LZ[1]) continue;
+    sel[i] = 1; selCount++;
+    if (x < sb[0]) sb[0] = x; if (x > sb[3]) sb[3] = x;
+    if (y < sb[1]) sb[1] = y; if (y > sb[4]) sb[4] = y;
+    if (z < sb[2]) sb[2] = z; if (z > sb[5]) sb[5] = z;
+  }
+  const out = { raw, sel, n, rawBox: rb, limits: [LX, LY, LZ], selCount, polylines: [], H: G.sizeZ, xf: null };
+  if (selCount < 2) return out;
+  const span = (a) => Math.max(sb[a + 3] - sb[a], 1e-6 * (1 + Math.abs(rb[a + 3] - rb[a])), 1e-9);
+  const rot = (G.rotZ || 0) * Math.PI / 180;
+  out.xf = {
+    cx: (sb[0] + sb[3]) / 2, cy: (sb[1] + sb[4]) / 2, zmin: sb[2],
+    sx: G.sizeX / span(0), sy: G.sizeY / span(1), sz: G.sizeZ / span(2),
+    c: Math.cos(rot), s: Math.sin(rot), flip: !!G.flip, H: G.sizeZ,
+  };
+  // runs of consecutive selected samples become separate polylines, in mm
+  let run = [];
+  const flush = () => { if (run.length >= 6) out.polylines.push(Float64Array.from(run)); run = []; };
+  for (let i = 0; i < n; i++) {
+    if (!sel[i]) { flush(); continue; }
+    const m = hgMap(out.xf, raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2]);
+    run.push(m[0], m[1], m[2]);
+  }
+  flush();
+  return out;
+}
+
+// raw curve coordinates → millimetres (centred, scaled per axis, rotated, optionally flipped)
+function hgMap(xf, x, y, z) {
+  const X = (x - xf.cx) * xf.sx, Y = (y - xf.cy) * xf.sy;
+  let Z = (z - xf.zmin) * xf.sz;
+  if (xf.flip) Z = xf.H - Z;
+  return [X * xf.c - Y * xf.s, X * xf.s + Y * xf.c, Z];
+}
+
+// Outline: for every angle and height, the outermost point of the curve within ± reach/2,
+// gaps filled, then smoothed. Result is a radius grid r[z][θ] (1 mm × 1°).
+function harmonoEnvelope(G, polylines, H) {
+  const NT = 360, dz = 1, NZ = Math.max(2, Math.ceil(H / dz) + 1);
+  const bins = new Float32Array(NZ * NT).fill(-1);
+  const put = (x, y, z) => {
+    let a = Math.atan2(y, x); if (a < 0) a += TAU;
+    const i = Math.min(NT - 1, Math.floor(a / TAU * NT));
+    const j = Math.min(NZ - 1, Math.max(0, Math.round(z / dz)));
+    const r = Math.hypot(x, y), k = j * NT + i;
+    if (r > bins[k]) bins[k] = r;
+  };
+  for (const pl of polylines) {
+    const m = pl.length / 3;
+    put(pl[0], pl[1], pl[2]);
+    for (let p = 1; p < m; p++) {
+      const ax = pl[p * 3 - 3], ay = pl[p * 3 - 2], az = pl[p * 3 - 1], bx = pl[p * 3], by = pl[p * 3 + 1], bz = pl[p * 3 + 2];
+      const k = Math.min(400, Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay, bz - az) / 0.5)));
+      for (let q = 1; q <= k; q++) { const f = q / k; put(ax + (bx - ax) * f, ay + (by - ay) * f, az + (bz - az) * f); }
+    }
+  }
+  const w = Math.max(0, Math.round((G.window || 0) / 2 / dz));
+  let E = new Float32Array(NZ * NT);
+  for (let i = 0; i < NT; i++)
+    for (let j = 0; j < NZ; j++) {
+      let mx = -1;
+      for (let jj = Math.max(0, j - w), je = Math.min(NZ - 1, j + w); jj <= je; jj++) { const v = bins[jj * NT + i]; if (v > mx) mx = v; }
+      E[j * NT + i] = mx;
+    }
+  const filled = new Uint8Array(NZ);
+  for (let j = 0; j < NZ; j++) {
+    const row = j * NT; let cnt = 0;
+    for (let i = 0; i < NT; i++) if (E[row + i] > 0) cnt++;
+    if (!cnt) continue;
+    filled[j] = 1;
+    if (cnt < NT) {
+      const src = E.slice(row, row + NT);
+      for (let i = 0; i < NT; i++) {
+        if (src[i] > 0) continue;
+        let a = 1, b = 1;
+        while (src[(i - a + NT) % NT] <= 0) a++;
+        while (src[(i + b) % NT] <= 0) b++;
+        const ra = src[(i - a + NT) % NT], rb2 = src[(i + b) % NT];
+        E[row + i] = ra + (rb2 - ra) * a / (a + b);
+      }
+    }
+  }
+  if (!filled.some(Boolean)) throw new Error("The selected part of the curve is empty.");
+  for (let j = 0; j < NZ; j++) {
+    if (filled[j]) continue;
+    let a = j - 1; while (a >= 0 && !filled[a]) a--;
+    let b = j + 1; while (b < NZ && !filled[b]) b++;
+    for (let i = 0; i < NT; i++) {
+      const ra = a >= 0 ? E[a * NT + i] : E[b * NT + i], rb2 = b < NZ ? E[b * NT + i] : E[a * NT + i];
+      const f = a >= 0 && b < NZ ? (j - a) / (b - a) : 0;
+      E[j * NT + i] = ra + (rb2 - ra) * f;
+    }
+  }
+  const sa = Math.round((G.smoothA || 0) / (360 / NT)), sz = Math.round((G.smoothZ || 0) / dz);
+  let T2 = new Float32Array(NZ * NT);
+  for (let pass = 0; pass < 2; pass++) {
+    if (sa > 0) {
+      for (let j = 0; j < NZ; j++) for (let i = 0; i < NT; i++) {
+        let acc = 0; for (let d = -sa; d <= sa; d++) acc += E[j * NT + (i + d + NT * 4) % NT];
+        T2[j * NT + i] = acc / (2 * sa + 1);
+      }
+      [E, T2] = [T2, E];
+    }
+    if (sz > 0) {
+      for (let i = 0; i < NT; i++) for (let j = 0; j < NZ; j++) {
+        let acc = 0, c = 0;
+        for (let d = -sz; d <= sz; d++) { const jj = j + d; if (jj < 0 || jj >= NZ) continue; acc += E[jj * NT + i]; c++; }
+        T2[j * NT + i] = acc / c;
+      }
+      [E, T2] = [T2, E];
+    }
+  }
+  return { NT, NZ, dz, H, r: E };
+}
+
+// drop points closer than `spacing` to the previously kept one (keeps the ends)
+function resamplePolylines(polylines, spacing, maxPts) {
+  let total = 0;
+  for (const pl of polylines) for (let p = 1; p < pl.length / 3; p++)
+    total += Math.hypot(pl[p * 3] - pl[p * 3 - 3], pl[p * 3 + 1] - pl[p * 3 - 2], pl[p * 3 + 2] - pl[p * 3 - 1]);
+  spacing = Math.max(spacing, total / Math.max(1, maxPts));
+  const out = [];
+  for (const pl of polylines) {
+    const m = pl.length / 3, keep = [pl[0], pl[1], pl[2]];
+    let lx = pl[0], ly = pl[1], lz = pl[2];
+    for (let p = 1; p < m; p++) {
+      const x = pl[p * 3], y = pl[p * 3 + 1], z = pl[p * 3 + 2];
+      if (p === m - 1 || Math.hypot(x - lx, y - ly, z - lz) >= spacing) { keep.push(x, y, z); lx = x; ly = y; lz = z; }
+    }
+    if (keep.length >= 6) out.push(Float32Array.from(keep));
+  }
+  return out;
+}
+
+// ---------- lattice: signed distance field + marching tetrahedra ----------
+// The field is the union of round strands around the curve and (optionally) the outline wall,
+// clipped to 0 ≤ z ≤ H. Marching tetrahedra on a Kuhn subdivision of the voxel grid has no
+// ambiguous cases, so the surface is always closed and manifold.
+const KUHN = [[0, 1, 3, 7], [0, 1, 5, 7], [0, 2, 3, 7], [0, 2, 6, 7], [0, 4, 5, 7], [0, 4, 6, 7]];
+const PLANE_SLOT = [-1, 0, 1, 2, -1, -1, -1, -1], SPAN_SLOT = [-1, -1, -1, -1, 0, 1, 2, 3];
+
+function latticeMesh(P, G, polylines, grid, Q, onProgress) {
+  const v = +Q.voxel || 1, R = G.strand / 2, H = P.height, band = 2 * v + 0.5;
+  const shell = G.solid === "outline+lattice";
+  const ringBand = G.solid === "lattice" && grid.btype === "ring";
+  const useRows = shell || ringBand;
+  const footH = P.bottom.footH;
+  const chan = G.channel ? Math.max(30, P.lamp.fittingD / 2) + P.lamp.clearance : 0;
+  const { zs, N, outer, inner, L } = grid;
+  const eps = 1e-3 * v;
+
+  const lines = resamplePolylines(polylines, Math.max(0.3, 0.6 * v), 5e6);
+  const S = [];
+  let Rmax = 0;
+  for (const pl of lines) {
+    const m = pl.length / 3;
+    for (let p = 0; p < m; p++) {
+      Rmax = Math.max(Rmax, Math.hypot(pl[p * 3], pl[p * 3 + 1]) + R);
+      if (p + 1 < m) S.push(pl[p * 3], pl[p * 3 + 1], pl[p * 3 + 2], pl[p * 3 + 3], pl[p * 3 + 4], pl[p * 3 + 5]);
+    }
+  }
+  if (useRows) for (let k = 0; k < outer.length; k++) Rmax = Math.max(Rmax, outer[k]);
+  const seg = Float64Array.from(S), nseg = seg.length / 6;
+  const half = Rmax + 3 * v, nx = Math.ceil(2 * half / v) + 1, x0 = -half, nxy = nx * nx;
+  const zAtK = (k) => (k - 2) * v + v / 2;            // z = 0 lies between two voxel layers
+  const nz = Math.ceil((H + 4 * v) / v) + 3;
+
+  const RR = new Float32Array(nxy), FI = new Float32Array(nxy);
+  for (let j = 0; j < nx; j++) for (let i = 0; i < nx; i++) {
+    const x = x0 + i * v, y = x0 + j * v, q = i + nx * j;
+    RR[q] = Math.hypot(x, y);
+    let a = Math.atan2(y, x); if (a < 0) a += TAU;
+    FI[q] = Math.min(N - 1e-6, a / TAU * N);
+  }
+  const reach = R + band, bz = 4, zb0 = -reach - 1;
+  const nb = Math.ceil((H + 2 * reach + 2) / bz) + 2;
+  const buckets = Array.from({ length: nb }, () => []);
+  for (let s2 = 0; s2 < nseg; s2++) {
+    const za = seg[s2 * 6 + 2], zb = seg[s2 * 6 + 5];
+    const b0 = Math.max(0, Math.floor((Math.min(za, zb) - reach - zb0) / bz));
+    const b1 = Math.min(nb - 1, Math.floor((Math.max(za, zb) + reach - zb0) / bz));
+    for (let b = b0; b <= b1; b++) buckets[b].push(s2);
+  }
+  const rOutS = new Float32Array(N), rInS = new Float32Array(N), RO = new Float32Array(nxy);
+  function rowsAt(z) {
+    const zc = Math.min(H, Math.max(0, z));
+    let lo = 0, hi = L;
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (zs[m] <= zc) lo = m; else hi = m; }
+    const f = zs[hi] > zs[lo] ? (zc - zs[lo]) / (zs[hi] - zs[lo]) : 0;
+    for (let i = 0; i < N; i++) {
+      rOutS[i] = outer[lo * N + i] + (outer[hi * N + i] - outer[lo * N + i]) * f;
+      rInS[i] = inner ? inner[lo * N + i] + (inner[hi * N + i] - inner[lo * N + i]) * f : 0;
+    }
+  }
+  const BIG = 1e6;
+  function slice(k, F) {
+    const z = zAtK(k);
+    if (useRows) rowsAt(z);
+    for (let q = 0; q < nxy; q++) {
+      let d = BIG;
+      if (useRows) {
+        const fi = FI[q], i0 = fi | 0, f = fi - i0, i1 = i0 + 1 === N ? 0 : i0 + 1;
+        const ro = rOutS[i0] + (rOutS[i1] - rOutS[i0]) * f, ri = rInS[i0] + (rInS[i1] - rInS[i0]) * f, rr = RR[q];
+        RO[q] = ro;
+        d = shell ? Math.max(rr - ro, ri - rr) : Math.max(rr - ro, ri - rr, z - footH);
+      }
+      F[q] = d;
+    }
+    const b = Math.floor((z - zb0) / bz);
+    if (b >= 0 && b < nb) for (const s2 of buckets[b]) {
+      const o = s2 * 6, ax = seg[o], ay = seg[o + 1], az = seg[o + 2];
+      const dx = seg[o + 3] - ax, dy = seg[o + 4] - ay, dz = seg[o + 5] - az;
+      if (z < Math.min(az, az + dz) - reach || z > Math.max(az, az + dz) + reach) continue;
+      const len2 = dx * dx + dy * dy + dz * dz || 1e-12;
+      const i0 = Math.max(0, Math.floor((Math.min(ax, ax + dx) - reach - x0) / v));
+      const i1 = Math.min(nx - 1, Math.ceil((Math.max(ax, ax + dx) + reach - x0) / v));
+      const j0 = Math.max(0, Math.floor((Math.min(ay, ay + dy) - reach - x0) / v));
+      const j1 = Math.min(nx - 1, Math.ceil((Math.max(ay, ay + dy) + reach - x0) / v));
+      const wz = z - az;
+      for (let j = j0; j <= j1; j++) {
+        const py = x0 + j * v - ay;
+        for (let i = i0; i <= i1; i++) {
+          const px = x0 + i * v - ax;
+          let t = (px * dx + py * dy + wz * dz) / len2; t = t < 0 ? 0 : t > 1 ? 1 : t;
+          const ex = px - t * dx, ey = py - t * dy, ez = wz - t * dz;
+          let dd = Math.sqrt(ex * ex + ey * ey + ez * ez) - R;
+          const q = i + nx * j;
+          if (shell) { const c = RR[q] - RO[q]; if (c > dd) dd = c; }     // keep strands inside the outline
+          if (chan) { const c = chan - RR[q]; if (c > dd) dd = c; }       // free channel for bulb + fitting
+          if (dd < F[q]) F[q] = dd;
+        }
+      }
+    }
+    for (let q = 0; q < nxy; q++) {
+      let f = F[q];
+      if (-z > f) f = -z;
+      if (z - H > f) f = z - H;
+      if (f > -eps && f < eps) f = eps;
+      F[q] = f;
+    }
+  }
+
+  let FA = new Float32Array(nxy), FB = new Float32Array(nxy);
+  let planeA = new Int32Array(nxy * 3).fill(-1), planeB = new Int32Array(nxy * 3);
+  const span = new Int32Array(nxy * 4);
+  let PV = new Float32Array(1 << 20), np = 0, IV = new Uint32Array(1 << 20), ni = 0;
+  const addV = (x, y, z) => {
+    if (np + 3 > PV.length) { const t = new Float32Array(PV.length * 2); t.set(PV); PV = t; }
+    PV[np++] = x; PV[np++] = y; PV[np++] = z; return np / 3 - 1;
+  };
+  const addT = (a, b, c) => {
+    if (ni + 3 > IV.length) { const t = new Uint32Array(IV.length * 2); t.set(IV); IV = t; }
+    IV[ni++] = a; IV[ni++] = b; IV[ni++] = c;
+  };
+  const cv = new Float64Array(8);
+  let k = 0, ci = 0, cj = 0;
+  const vert = (a, b) => {   // corner a is a subset of corner b (Kuhn edges always are)
+    const dir = a ^ b, gi = ci + (a & 1), gj = cj + ((a >> 1) & 1), az = (a >> 2) & 1, base = gi + nx * gj;
+    let cache, slot;
+    if (dir & 4) { cache = span; slot = base * 4 + SPAN_SLOT[dir]; }
+    else { cache = az ? planeB : planeA; slot = base * 3 + PLANE_SLOT[dir]; }
+    const hit = cache[slot];
+    if (hit >= 0) return hit;
+    const fa = cv[a], fb = cv[b], t = fa / (fa - fb);
+    const ax = x0 + gi * v, ay = x0 + gj * v, azz = zAtK(k + az);
+    const bx = x0 + (ci + (b & 1)) * v, by = x0 + (cj + ((b >> 1) & 1)) * v, bzz = zAtK(k + ((b >> 2) & 1));
+    const id = addV(ax + (bx - ax) * t, ay + (by - ay) * t, azz + (bzz - azz) * t);
+    cache[slot] = id;
+    return id;
+  };
+  const edge = (p, q) => ((p & q) === p ? vert(p, q) : vert(q, p));
+  const emit = (ids, inC, outC) => {
+    const ox = (outC & 1) - (inC & 1), oy = ((outC >> 1) & 1) - ((inC >> 1) & 1), oz = ((outC >> 2) & 1) - ((inC >> 2) & 1);
+    let nxn = 0, nyn = 0, nzn = 0;                                   // Newell normal of the polygon
+    for (let a = 0; a < ids.length; a++) {
+      const p = ids[a] * 3, q = ids[(a + 1) % ids.length] * 3;
+      nxn += (PV[p + 1] - PV[q + 1]) * (PV[p + 2] + PV[q + 2]);
+      nyn += (PV[p + 2] - PV[q + 2]) * (PV[p] + PV[q]);
+      nzn += (PV[p] - PV[q]) * (PV[p + 1] + PV[q + 1]);
+    }
+    const flip = nxn * ox + nyn * oy + nzn * oz < 0;                  // normal must point inside → outside
+    if (ids.length === 3) { if (flip) addT(ids[0], ids[2], ids[1]); else addT(ids[0], ids[1], ids[2]); }
+    else if (flip) { addT(ids[0], ids[2], ids[1]); addT(ids[0], ids[3], ids[2]); }
+    else { addT(ids[0], ids[1], ids[2]); addT(ids[0], ids[2], ids[3]); }
+  };
+
+  slice(0, FA);
+  let lastRep = 0;
+  for (k = 0; k < nz - 1; k++) {
+    slice(k + 1, FB);
+    planeB.fill(-1); span.fill(-1);
+    for (cj = 0; cj < nx - 1; cj++) for (ci = 0; ci < nx - 1; ci++) {
+      const q = ci + nx * cj;
+      cv[0] = FA[q]; cv[1] = FA[q + 1]; cv[2] = FA[q + nx]; cv[3] = FA[q + nx + 1];
+      cv[4] = FB[q]; cv[5] = FB[q + 1]; cv[6] = FB[q + nx]; cv[7] = FB[q + nx + 1];
+      let neg = 0;
+      for (let c = 0; c < 8; c++) if (cv[c] < 0) neg++;
+      if (neg === 0 || neg === 8) continue;
+      for (const tet of KUHN) {
+        const ins = [], outs = [];
+        for (let a = 0; a < 4; a++) (cv[tet[a]] < 0 ? ins : outs).push(tet[a]);
+        if (ins.length === 0 || ins.length === 4) continue;
+        if (ins.length === 1) emit([edge(ins[0], outs[0]), edge(ins[0], outs[1]), edge(ins[0], outs[2])], ins[0], outs[0]);
+        else if (ins.length === 3) emit([edge(outs[0], ins[0]), edge(outs[0], ins[1]), edge(outs[0], ins[2])], ins[0], outs[0]);
+        else emit([edge(ins[0], outs[0]), edge(ins[0], outs[1]), edge(ins[1], outs[1]), edge(ins[1], outs[0])], ins[0], outs[0]);
+      }
+    }
+    [FA, FB] = [FB, FA];
+    [planeA, planeB] = [planeB, planeA];
+    if (onProgress && k - lastRep >= 4) { lastRep = k; onProgress(0.1 + 0.83 * k / nz); }
+  }
+
+  // drop pieces that would float in mid-air: keep what touches the bed plus the largest piece
+  let positions, index, nv, removed = 0;
+  {
+    const nv0 = np / 3, root = componentRoots(nv0, IV, ni);
+    const tris = new Map(), bed = new Set();
+    for (let t = 0; t < ni; t += 3) { const r = root[IV[t]]; tris.set(r, (tris.get(r) || 0) + 1); }
+    for (let i = 0; i < nv0; i++) if (PV[i * 3 + 2] < 0.3) bed.add(root[i]);
+    let largest = -1, best = -1;
+    for (const [r, c] of tris) if (c > best) { best = c; largest = r; }
+    const keep = (r) => r === largest || bed.has(r);
+    for (const r of tris.keys()) if (!keep(r)) removed++;
+    const remap = new Int32Array(nv0).fill(-1);
+    const outP = [], outI = new Uint32Array(ni);
+    let m = 0, nvk = 0;
+    for (let t = 0; t < ni; t += 3) {
+      if (!keep(root[IV[t]])) continue;
+      for (let e = 0; e < 3; e++) {
+        const a = IV[t + e];
+        if (remap[a] < 0) { remap[a] = nvk++; outP.push(PV[a * 3], PV[a * 3 + 1], PV[a * 3 + 2]); }
+        outI[m++] = remap[a];
+      }
+    }
+    positions = new Float32Array(outP); index = outI.slice(0, m); nv = nvk;
+  }
+  // per-vertex overhang from area-weighted normals (ignore the part standing on the bed)
+  const nrm = new Float32Array(np);
+  for (let t = 0; t < ni; t += 3) {
+    const a = index[t] * 3, b = index[t + 1] * 3, c = index[t + 2] * 3;
+    const ux = positions[b] - positions[a], uy = positions[b + 1] - positions[a + 1], uz = positions[b + 2] - positions[a + 2];
+    const wx = positions[c] - positions[a], wy = positions[c + 1] - positions[a + 1], wz = positions[c + 2] - positions[a + 2];
+    const nx2 = uy * wz - uz * wy, ny2 = uz * wx - ux * wz, nz2 = ux * wy - uy * wx;
+    for (const p of [a, b, c]) { nrm[p] += nx2; nrm[p + 1] += ny2; nrm[p + 2] += nz2; }
+  }
+  const overhang = new Float32Array(nv);
+  let maxOv = 0, over = 0, counted = 0;
+  const lim = P.print.overhang;
+  for (let i = 0; i < nv; i++) {
+    if (positions[i * 3 + 2] < 0.3) continue;
+    const len = Math.hypot(nrm[i * 3], nrm[i * 3 + 1], nrm[i * 3 + 2]) || 1, nzv = nrm[i * 3 + 2] / len;
+    const ov = nzv < 0 ? Math.asin(Math.min(1, -nzv)) * 180 / Math.PI : 0;
+    overhang[i] = ov; counted++;
+    if (ov > maxOv) maxOv = ov;
+    if (ov > lim) over++;
+  }
+  const root = componentRoots(nv, index, index.length);
+  const roots = new Set(); for (let k = 0; k < index.length; k++) roots.add(root[index[k]]);
+  return { positions, index, overhang, maxOv, overPct: counted ? 100 * over / counted : 0, parts: roots.size, removed, voxels: nxy * nz };
+}
+
+// connected components (union-find over triangles); returns the root of every vertex
+function componentRoots(nv, idx, n) {
+  const p = new Int32Array(nv);
+  for (let i = 0; i < nv; i++) p[i] = i;
+  const find = (a) => { while (p[a] !== a) { p[a] = p[p[a]]; a = p[a]; } return a; };
+  for (let k = 0; k < n; k += 3) {
+    const a = find(idx[k]);
+    let b = find(idx[k + 1]); if (b !== a) p[b] = a;
+    b = find(idx[k + 2]); if (b !== a) p[b] = a;
+  }
+  for (let i = 0; i < nv; i++) p[i] = find(i);
+  return p;
+}
+
 // ---------- main generator ----------
-function generate(P, Q, onProgress) {
+function generate(P0, Q, onProgress) {
+  let P = P0, env = null, hg = null;
+  const G = P0.harmono;
+  const harmono = P0.mode === "harmonograph" && !!G;
+  if (harmono) {
+    hg = harmonoCurve(G, Q.hgSamples || 20000);
+    if (!hg.polylines.length) throw new Error("The section is empty: widen the time range or the cut box.");
+    env = harmonoEnvelope(G, hg.polylines, hg.H);
+    P = Object.assign({}, P0, { height: hg.H, conic: 0, patterns: G.applyPatterns ? P0.patterns : [] });
+  }
+  const lattice = harmono && G.solid !== "outline";
+  if (lattice) Q = Object.assign({}, Q, { N: 360, L: Math.max(8, Math.ceil(P.height)) });
   const N = Q.N, H = P.height;
-  const spiral = P.printStyle === "spiral";
+  const spiral = P.printStyle === "spiral" && !lattice;
   const B = P.bottom;
-  const btype = spiral ? "sleeve" : B.type;
-  const useNotch = !spiral && B.notch && (btype === "sleeve" || btype === "ring");
+  const btype = spiral ? "sleeve" : (lattice && B.type === "legged") ? "sleeve" : B.type;
+  const useNotch = !spiral && !lattice && B.notch && (btype === "sleeve" || btype === "ring");
   const cosT = new Float64Array(N), sinT = new Float64Array(N);
   for (let i = 0; i < N; i++) { cosT[i] = Math.cos(i * TAU / N); sinT[i] = Math.sin(i * TAU / N); }
 
@@ -485,12 +947,12 @@ function generate(P, Q, onProgress) {
   }
   const zs = zs0.concat(bps.filter(b => b > 0 && b < H)).sort((a, b) => a - b);
   const L = zs.length - 1;
-  const shape = makeShape(P);
+  const shape = makeShape(P, env);
 
   // ---- cable notch: per-column lift of the bottom edge (arched) ----
   const notchF = new Float64Array(N);
   if (useNotch) {
-    const rb = shape.prof(0) * (1 - 0.5 * P.conic);
+    const rb = shape.bottomR;
     const hw = B.notchW / 2;
     for (let i = 0; i < N; i++) {
       let dd = Math.abs(((i * 360 / N - NOTCH_ANGLE + 540) % 360) - 180) * Math.PI / 180 * rb;
@@ -549,7 +1011,7 @@ function generate(P, Q, onProgress) {
         if (ri < 0.5) ri = 0.5;
         inner[base + i] = ri;
       }
-      if (onProgress && j - last >= 8) { last = j; onProgress(0.9 * j / L); }
+      if (onProgress && j - last >= 8) { last = j; onProgress((lattice ? 0.1 : 0.9) * j / L); }
     }
   }
 
@@ -564,6 +1026,11 @@ function generate(P, Q, onProgress) {
   }
 
   // ---- mesh assembly ----
+  let pos, idx, overhang, maxOv = 0, overPct = 0, lat = null;
+  if (lattice) {
+    lat = latticeMesh(P, G, hg.polylines, { zs, N, outer, inner, L, btype }, Q, onProgress);
+    pos = lat.positions; idx = lat.index; overhang = lat.overhang; maxOv = lat.maxOv; overPct = lat.overPct;
+  } else {
   const posArr = [], idxArr = [];
   let nv = 0;
   const addV = (x, y, z) => { posArr.push(x, y, z); return nv++; };
@@ -640,12 +1107,12 @@ function generate(P, Q, onProgress) {
       }
     }
   }
-  const pos = new Float32Array(posArr), idx = new Uint32Array(idxArr);
+  pos = new Float32Array(posArr); idx = new Uint32Array(idxArr);
   if (onProgress) onProgress(0.93);
 
   // ---- per-vertex overhang (degrees from vertical) on the wall surfaces ----
-  const overhang = new Float32Array(nv);
-  let maxOv = 0, overCount = 0, gridCount = 0;
+  overhang = new Float32Array(nv);
+  let overCount = 0, gridCount = 0;
   const ovLimit = P.print.overhang;
   const surf = spiral ? [[OUT0, 1]] : [[OUT0, 1], [IN0, -1]];
   for (const [s0, sign] of surf)
@@ -662,10 +1129,12 @@ function generate(P, Q, onProgress) {
         overhang[v] = ov;
         if (j > 0) { gridCount++; if (ov > maxOv) maxOv = ov; if (ov > ovLimit) overCount++; }
       }
+  overPct = gridCount ? 100 * overCount / gridCount : 0;
+  }
 
   // ---- stats ----
   let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-  for (let v = 0; v < nv * 3; v += 3) {
+  for (let v = 0; v < pos.length; v += 3) {
     const x = pos[v], y = pos[v + 1], z = pos[v + 2];
     if (x < minX) minX = x; if (x > maxX) maxX = x;
     if (y < minY) minY = y; if (y > maxY) maxY = y;
@@ -681,7 +1150,7 @@ function generate(P, Q, onProgress) {
   }
   let area = 0;
   const perQuad = spiral ? 6 : 12;
-  for (let q = 0; q < N * L; q++) for (let s = 0; s < 6; s += 3) {
+  if (!lattice) for (let q = 0; q < N * L; q++) for (let s = 0; s < 6; s += 3) {
     const k = q * perQuad + s;
     const a = idx[k] * 3, b = idx[k + 1] * 3, c = idx[k + 2] * 3;
     const ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2];
@@ -714,6 +1183,16 @@ function generate(P, Q, onProgress) {
     if (rb >= 0 && rmin - rb < bulbClear) { bulbClear = rmin - rb; bulbClearZ = zs[j]; }
     if (btype !== "legged" && zs[j] <= P.lamp.socketTop) fitClear = Math.min(fitClear, rmin - P.lamp.fittingD / 2);
   }
+  if (lattice) {
+    // measure the real mesh: strands can come closer to the bulb and the fitting than the outline
+    bulbClear = Infinity; fitClear = Infinity;
+    for (let v = 0; v < pos.length; v += 3) {
+      const z = pos[v + 2], r = Math.hypot(pos[v], pos[v + 1]);
+      const rbv = bulbRadiusAt(z - glassStart);
+      if (rbv >= 0 && r - rbv < bulbClear) { bulbClear = r - rbv; bulbClearZ = z; }
+      if (btype !== "legged" && z <= P.lamp.socketTop) fitClear = Math.min(fitClear, r - P.lamp.fittingD / 2);
+    }
+  }
   const bulbTop = glassStart + 83;
 
   // finest pattern detail (half wavelength), in mm
@@ -744,19 +1223,22 @@ function generate(P, Q, onProgress) {
     positions: pos, index: idx, overhang,
     leg: leg ? { positions: leg.positions, index: leg.index } : null,
     stats: {
-      triangles: idx.length / 3, vertices: nv, legTriangles: leg ? leg.index.length / 3 : 0,
+      triangles: idx.length / 3, vertices: pos.length / 3, legTriangles: leg ? leg.index.length / 3 : 0,
       bbox: [minX, minY, minZ, maxX, maxY, maxZ],
       volume: signedVolume(pos, idx), zCentroid: vol6 ? zmom / vol6 : H / 2, outerArea: area,
       minOuterR, maxOuterR,
       minInnerR: inner ? minInnerR : null,
       minWall: inner ? minWall : null,
       clamped, fallback, usedClipper, limited, N, L,
-      maxOverhang: maxOv, overPct: gridCount ? 100 * overCount / gridCount : 0,
+      maxOverhang: maxOv, overPct,
       bulbClear, bulbClearZ, bulbTop, glassStart, fitClear,
       finest, finestName, btype,
       sockets: sockets ? { r: sockets.r, fits: sockets.fits, sd: sockets.C.sd, wallInner: wallInnerMinPlate } : null,
       legInfo: leg ? { minCurvMargin: leg.minCurvMargin, footR: leg.footR } : null,
+      height: H, spiral,
+      hg: hg ? { pieces: hg.polylines.length, samples: hg.selCount, lattice: lat ? { parts: lat.parts, removed: lat.removed, strand: G.strand, voxel: +Q.voxel, voxels: lat.voxels } : null } : null,
     },
+    hgExport: hg ? { env: { NT: env.NT, NZ: env.NZ, dz: env.dz, r: env.r }, strands: lattice ? resamplePolylines(hg.polylines, 2, 20000) : [] } : null,
   };
 }
 
@@ -801,7 +1283,10 @@ const NOZZLE = 0.6;
 const STORAGE_KEY = "sine-lamp-studio:v2";
 const APP_VERSION = 2;
 
+const OSC = (on, amp, freq, phase, damp) => ({ on: !!on, amp, freq, phase, damp });
+const LFO_TEMPLATE = { on: true, target: "x1.phase", freq: 0.05, phase: 0, depth: 0.3 };
 const DEFAULTS = {
+  mode: "vase",
   printStyle: "normal",
   height: 250, rBottom: 70, rBelly: 100, bellyAt: 35, rNeck: 66, neckAt: 80, rTop: 74,
   conic: 0,
@@ -817,6 +1302,17 @@ const DEFAULTS = {
   legs: { count: 3, style: "arch", height: 90, spread: 45, width: 14, thick: 9, tol: 0.25 },
   lamp: { socketTop: 60, fittingD: 40.5, socketAbove: 12, holderBelow: 55, clearance: 15 },
   print: { overhang: 45, autoLimit: false },
+  harmono: {
+    duration: 30,
+    x: [OSC(1, 1, 2, 0, 0.02), OSC(1, 0.25, 6.02, 0, 0.01), OSC(0, 0.3, 5, 0, 0.02)],
+    y: [OSC(1, 1, 2, 90, 0.02), OSC(1, 0.25, 6.02, 270, 0.01), OSC(0, 0.3, 4, 0, 0.02)],
+    zMode: "time", z: OSC(1, 1, 0.05, 0, 0),
+    lfos: [],
+    tFrom: 0, tTo: 100, box: { x0: 0, x1: 100, y0: 0, y1: 100, z0: 0, z1: 100 },
+    sizeX: 190, sizeY: 190, sizeZ: 240, rotZ: 0, flip: false,
+    window: 20, smoothA: 3, smoothZ: 4, applyPatterns: false,
+    solid: "outline", strand: 3, voxel: 0.8, channel: true,
+  },
   quality: { N: 720, step: 0.5 },
 };
 
@@ -846,6 +1342,16 @@ const PRESETS = {
     patterns: [{ ...PATTERN_TEMPLATES.terraces, amp: 1.8, rings: 12, shape: "sine" }, { ...PATTERN_TEMPLATES.flutes, amp: 2, n: 36, shape: "ridge" }] },
   "Superformula star": { patterns: [{ ...PATTERN_TEMPLATES.superformula, blend: 0.4, m: 7, n1: 3, n2: 5, n3: 5, twist: 90 }] },
   "Spiral-vase ribbon": { printStyle: "spiral", height: 280, patterns: [{ ...PATTERN_TEMPLATES.twist, amp: 6.5, n: 7, twist: 240, twistMode: "ease", shape: "sine" }] },
+  "Harmonograph · twisted flower": { mode: "harmonograph" },
+  "Harmonograph · FM bloom": { mode: "harmonograph", harmono: {
+    duration: 40, window: 26, smoothA: 3, smoothZ: 6, sizeX: 200, sizeY: 200, sizeZ: 240,
+    x: [OSC(1, 1, 2, 0, 0.012), OSC(1, 0.22, 10.03, 0, 0.01), OSC(0, 0.3, 5, 0, 0.02)],
+    y: [OSC(1, 1, 2, 90, 0.012), OSC(1, 0.22, 10.03, 270, 0.01), OSC(0, 0.3, 4, 0, 0.02)],
+    lfos: [{ on: true, target: "x2.amp", freq: 0.05, phase: 0, depth: 0.6 }, { on: true, target: "y2.amp", freq: 0.05, phase: 0, depth: 0.6 }] } },
+  "Harmonograph · lattice lantern": { mode: "harmonograph", bottom: { type: "ring" }, harmono: {
+    solid: "outline+lattice", strand: 3, duration: 10, window: 40, smoothA: 4, smoothZ: 10, sizeX: 180, sizeY: 180, sizeZ: 220,
+    x: [OSC(1, 1, 2, 0, 0.01), OSC(0, 0.3, 3, 0, 0.01), OSC(0, 0.3, 5, 0, 0.02)],
+    y: [OSC(1, 1, 3, 90, 0.01), OSC(0, 0.3, 3, 270, 0.01), OSC(0, 0.3, 4, 0, 0.02)] } },
   "Tripod table lamp": { height: 200, rBottom: 75, rBelly: 98, bellyAt: 45, rNeck: 80, neckAt: 85, rTop: 70,
     bottom: { type: "legged" }, legs: { count: 3, style: "arch" },
     patterns: [{ ...PATTERN_TEMPLATES.twist, amp: 4, n: 18, twist: 90, shape: "scallop" }] },
@@ -864,6 +1370,11 @@ function deepMerge(base, over) {
 // fill missing pattern fields from the templates (older files, presets)
 function normalize(p) {
   p.patterns = (p.patterns || []).filter(q => PATTERN_TEMPLATES[q.type]).map(q => ({ ...PATTERN_TEMPLATES[q.type], ...q }));
+  const G = p.harmono, D = DEFAULTS.harmono;
+  for (const ax of ["x", "y"]) G[ax] = [0, 1, 2].map(k => ({ ...D[ax][k], ...((G[ax] || [])[k] || {}) }));
+  G.z = { ...D.z, ...G.z };
+  G.box = { ...D.box, ...G.box };
+  G.lfos = (G.lfos || []).map(l => ({ ...LFO_TEMPLATE, ...l }));
   return p;
 }
 
@@ -874,7 +1385,21 @@ try {
 } catch (e) { /* storage unavailable */ }
 const persist = () => { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(params)); } catch (e) {} };
 
-const view = { layout: "assembled", overhangMap: false, bulb: true };
+const view = { layout: "assembled", overhangMap: false, bulb: true, curve: true };
+const isHarmono = () => params.mode === "harmonograph";
+const isLattice = () => isHarmono() && params.harmono.solid !== "outline";
+const effectiveSpiral = () => params.printStyle === "spiral" && !isLattice();
+const effHeight = () => (isHarmono() ? params.harmono.sizeZ : params.height);
+function hgCycles(G) {
+  const fs = [...G.x, ...G.y, ...(G.zMode === "sine" ? [G.z] : [])].filter(o => o.on).map(o => Math.abs(o.freq));
+  return G.duration * Math.max(0.05, ...fs);
+}
+const hgSamples = (G, perCycle, lo, hi) => Math.round(Math.min(hi, Math.max(lo, hgCycles(G) * perCycle)));
+function previewVoxel(G) {
+  const dim = Math.max(G.sizeX, G.sizeY, G.sizeZ) * 1.15;
+  // coarse for speed, but never coarser than half the strand thickness or strands break up
+  return Math.min(Math.max(0.8, dim / 110), Math.max(0.6, 0.5 * G.strand));
+}
 
 // =====================================================================
 // UI helpers
@@ -959,6 +1484,19 @@ function buildUI() {
       el("button", { class: "btn small", type: "button", onclick: () => { params = clone(DEFAULTS); buildUI(); changed(); } }, "Reset all settings")),
   ));
 
+  // ---- mode ----
+  const modeSeg = el("div", { class: "seg" });
+  const modeBtns = [["vase", "Vase"], ["harmonograph", "Harmonograph"]].map(([v, t]) => {
+    const b = el("button", { type: "button", onclick: () => {
+      if (params.mode === v) return;
+      params.mode = v; buildUI(); changed(); pendingResetView = true;
+    } }, t);
+    if (params.mode === v) b.classList.add("on");
+    return b;
+  });
+  modeSeg.append(...modeBtns);
+  ui.append(section("Mode", true, modeSeg));
+
   // ---- print style ----
   const seg = el("div", { class: "seg" });
   const segBtns = [["normal", "Normal (thick wall)"], ["spiral", "Spiral vase"]].map(([v, t]) => {
@@ -966,6 +1504,7 @@ function buildUI() {
       params.printStyle = v; segBtns.forEach(x => x.classList.toggle("on", x === b)); updateVisibility(); changed();
     } }, t);
     if (params.printStyle === v) b.classList.add("on");
+    if (v === "spiral") refs.spiralBtn = b;
     return b;
   });
   seg.append(...segBtns);
@@ -977,7 +1516,10 @@ function buildUI() {
   ui.append(section("Print style", true, seg, refs.spiralHint));
 
   // ---- shape ----
-  ui.append(section("Vase shape", true,
+  refs.hgBox = el("div");
+  ui.append(refs.hgBox);
+  buildHarmonoUI();
+  ui.append(refs.vaseSec = section("Vase shape", true,
     slider(params, "height", "Height", 40, 360, 1, "mm"),
     slider(params, "rBottom", "Bottom radius", 15, 175, 0.5, "mm"),
     slider(params, "rBelly", "Belly radius", 15, 175, 0.5, "mm"),
@@ -993,7 +1535,8 @@ function buildUI() {
   const addSel = el("select", { onchange: () => { if (addSel.value) addPattern(addSel.value); addSel.value = ""; } },
     el("option", { value: "" }, "+ Add pattern…"),
     ...Object.entries(PATTERN_NAMES).map(([k, v]) => el("option", { value: k }, v)));
-  ui.append(section("Sine patterns", true, refs.patternBox, el("div", { class: "row" }, addSel),
+  refs.hgApply = checkRow(params.harmono, "applyPatterns", "Apply these patterns to the harmonograph outline");
+  ui.append(section("Sine patterns", true, refs.hgApply, refs.patternBox, el("div", { class: "row" }, addSel),
     el("div", { class: "hint" }, "Patterns stack: Rose and Superformula reshape the cross-section (multiply), the others add ripples on top. Counts are whole numbers so the surface closes seamlessly.")));
   buildPatterns();
 
@@ -1136,16 +1679,106 @@ function addPattern(type) {
   buildPatterns(); changed();
 }
 
-function effectiveBottom() { return params.printStyle === "spiral" ? "sleeve" : params.bottom.type; }
+function buildHarmonoUI() {
+  const G = params.harmono, box = refs.hgBox;
+  box.innerHTML = "";
+  const hint = (...t) => el("div", { class: "hint" }, ...t);
+  const oscCard = (o, title) => {
+    const card = el("div", { class: "pattern" + (o.on ? "" : " off") });
+    const c = el("input", { type: "checkbox", title: "Enabled", onchange: () => { o.on = c.checked; card.classList.toggle("off", !o.on); changed(); } });
+    c.checked = o.on;
+    card.append(el("div", { class: "pattern-head" }, c, el("span", { class: "name" }, title)),
+      slider(o, "amp", "Amplitude", 0, 2, 0.01, ""),
+      slider(o, "freq", "Frequency", 0, 12, 0.001, "Hz"),
+      slider(o, "phase", "Phase", 0, 360, 1, "°"),
+      slider(o, "damp", "Damping", 0, 0.3, 0.001, "/s"));
+    return card;
+  };
+  box.append(section("Harmonograph · oscillators", true,
+    slider(G, "duration", "Duration", 1, 200, 0.5, "s"),
+    el("div", { class: "subhead" }, "X axis"), ...G.x.map((o, k) => oscCard(o, `X${k + 1}`)),
+    el("div", { class: "subhead" }, "Y axis"), ...G.y.map((o, k) => oscCard(o, `Y${k + 1}`)),
+    el("div", { class: "subhead" }, "Z axis"),
+    selectRow(G, "zMode", "Z is", [["time", "Time (rises steadily)"], ["sine", "Its own sine oscillator"]], () => { buildHarmonoUI(); updateVisibility(); }),
+    G.zMode === "sine" ? oscCard(G.z, "Z") : null,
+    hint("Each oscillator is A·sin(2π·f·t + φ)·e", el("sup", {}, "−d·t"), ". X and Y add up to three of them. Near-whole-number frequency ratios give the classic figures; a small detune makes the figure rotate slowly, damping makes it shrink.")));
+
+  const targets = [];
+  const props = [["amp", "amplitude"], ["freq", "frequency"], ["phase", "phase"], ["damp", "damping"]];
+  for (const ax of ["x", "y"]) for (let k = 1; k <= 3; k++) for (const [p, t] of props) targets.push([`${ax}${k}.${p}`, `${ax.toUpperCase()}${k} ${t}`]);
+  if (G.zMode === "sine") for (const [p, t] of props) targets.push([`z.${p}`, `Z ${t}`]);
+  const lfoBox = el("div");
+  G.lfos.forEach((l, k) => {
+    const card = el("div", { class: "pattern" + (l.on ? "" : " off") });
+    const c = el("input", { type: "checkbox", title: "Enabled", onchange: () => { l.on = c.checked; card.classList.toggle("off", !l.on); changed(); } });
+    c.checked = l.on;
+    card.append(el("div", { class: "pattern-head" }, c, el("span", { class: "name" }, `LFO ${k + 1}`),
+      el("button", { class: "btn small", type: "button", title: "Remove", onclick: () => { G.lfos.splice(k, 1); buildHarmonoUI(); changed(); } }, "✕")),
+      selectRow(l, "target", "Modulates", targets),
+      slider(l, "freq", "LFO frequency", 0, 3, 0.001, "Hz"),
+      slider(l, "phase", "LFO phase", 0, 360, 1, "°"),
+      slider(l, "depth", "Depth", -1, 1, 0.01, "", { note: "±100 % · phase ±180°" }));
+    lfoBox.append(card);
+  });
+  if (!G.lfos.length) lfoBox.append(el("div", { class: "sub" }, "No modulation."));
+  box.append(section("Harmonograph · modulation", G.lfos.length > 0, lfoBox,
+    el("div", { class: "btn-row" }, el("button", { class: "btn small", type: "button", disabled: G.lfos.length >= 6,
+      onclick: () => { G.lfos.push(clone(LFO_TEMPLATE)); buildHarmonoUI(); changed(); } }, "+ Add LFO")),
+    hint("An LFO is a slow sine that changes an oscillator setting over time: amplitude, frequency and damping by ± depth × 100 %, phase by ± depth × 180°.")));
+
+  box.append(section("Harmonograph · section", true,
+    slider(G, "tFrom", "Time from", 0, 100, 0.5, "%"),
+    slider(G, "tTo", "Time to", 0, 100, 0.5, "%"),
+    el("div", { class: "subhead" }, "Cut box (% of the curve's extent)"),
+    slider(G.box, "x0", "X from", 0, 100, 1, "%"), slider(G.box, "x1", "X to", 0, 100, 1, "%"),
+    slider(G.box, "y0", "Y from", 0, 100, 1, "%"), slider(G.box, "y1", "Y to", 0, 100, 1, "%"),
+    slider(G.box, "z0", "Z from", 0, 100, 1, "%"), slider(G.box, "z1", "Z to", 0, 100, 1, "%"),
+    hint("The bright part of the curve in the viewer is kept; the blue wireframe is the cut box. The kept part is then scaled to the size below.")));
+
+  box.append(section("Harmonograph · size & outline", true,
+    slider(G, "sizeX", "Width (X)", 30, 350, 1, "mm"),
+    slider(G, "sizeY", "Depth (Y)", 30, 350, 1, "mm"),
+    slider(G, "sizeZ", "Height (Z)", 30, 360, 1, "mm"),
+    slider(G, "rotZ", "Rotate", 0, 360, 1, "°"),
+    checkRow(G, "flip", "Flip upside down"),
+    slider(G, "window", "Outline reach", 2, 100, 1, "mm", { note: "height band per slice" }),
+    slider(G, "smoothA", "Smooth around", 0, 30, 0.5, "°"),
+    slider(G, "smoothZ", "Smooth vertically", 0, 40, 0.5, "mm"),
+    hint("The outline is the outermost point of the curve at every angle, taken over a band of ", el("b", {}, "reach"),
+      " height. It becomes the shade wall and uses the wall thickness, bottom, legs, checks and exports below.")));
+
+  refs.latBox = el("div", {},
+    slider(G, "strand", "Strand thickness", 1.2, 10, 0.1, "mm"),
+    checkRow(G, "channel", "Keep a channel free for bulb & fitting"),
+    selectRow(G, "voxel", "Lattice resolution (render)", [["1", "1.0 mm"], ["0.8", "0.8 mm (default)"], ["0.6", "0.6 mm"], ["0.5", "0.5 mm"]]),
+    hint("The lattice keeps the curve itself as round strands, merged with the wall into one watertight solid. Pieces that would float in mid-air are removed. ",
+      "Inner strands are nearly horizontal, so print with (organic) supports. Lattice modes use the Normal print style and a sleeve or ring bottom."));
+  box.append(section("Harmonograph · solid", true,
+    selectRow(G, "solid", "Keep", [["outline", "Outline only (default)"], ["outline+lattice", "Outline + inner lattice"], ["lattice", "Lattice only (strands)"]], updateVisibility),
+    refs.latBox));
+}
+
+function effectiveBottom() {
+  if (effectiveSpiral()) return "sleeve";
+  if (isLattice() && params.bottom.type === "legged") return "sleeve";
+  return params.bottom.type;
+}
 
 function updateVisibility() {
-  const spiral = params.printStyle === "spiral";
+  const spiral = effectiveSpiral(), hgm = isHarmono(), lat = isLattice();
   const bt = effectiveBottom();
+  refs.vaseSec.style.display = hgm ? "none" : "";
+  refs.hgBox.style.display = hgm ? "" : "none";
+  refs.hgApply.style.display = hgm ? "" : "none";
+  refs.latBox.style.display = lat ? "" : "none";
+  refs.spiralBtn.disabled = lat;
+  refs.bottomSel.querySelector('option[value="legged"]').disabled = lat;
+  document.getElementById("curveLbl").style.display = hgm ? "" : "none";
   refs.wallBox.style.display = spiral ? "none" : "";
   refs.wallSpiral.style.display = spiral ? "" : "none";
   refs.spiralHint.style.display = spiral ? "" : "none";
   refs.bottomSel.querySelector("select").disabled = spiral;
-  refs.notchBox.style.display = !spiral && bt !== "legged" ? "" : "none";
+  refs.notchBox.style.display = !spiral && !lat && bt !== "legged" ? "" : "none";
   refs.notchDims.style.display = params.bottom.notch ? "" : "none";
   refs.ringBox.style.display = bt === "ring" ? "" : "none";
   refs.legBox.style.display = bt === "legged" ? "" : "none";
@@ -1165,11 +1798,19 @@ function updateWallHint() {
 
 function renderQuality() {
   const q = params.quality;
-  return { N: +q.N, L: Math.max(8, Math.ceil(params.height / +q.step)) };
+  const Q = { N: +q.N, L: Math.max(8, Math.ceil(effHeight() / +q.step)) };
+  if (isHarmono()) { Q.hgSamples = hgSamples(params.harmono, 600, 20000, 400000); Q.voxel = +params.harmono.voxel; }
+  return Q;
 }
 function updateEstimate() {
   const { N, L } = renderQuality();
-  const tris = params.printStyle === "spiral" ? 2 * N * L + 2 * N : 4 * N * L + 4 * N;
+  if (isLattice()) {
+    const G = params.harmono, v = +G.voxel, d = Math.max(G.sizeX, G.sizeY) * 1.45 + 6 * v;
+    const mv = (d / v) * (d / v) * (G.sizeZ / v) / 1e6;
+    refs.estimate.innerHTML = `High-res lattice: <b>${mv.toFixed(0)} M</b> voxels at ${v} mm. Size depends on the curve (typically 2–6 M triangles).`;
+    return;
+  }
+  const tris = effectiveSpiral() ? 2 * N * L + 2 * N : 4 * N * L + 4 * N;
   const mb = (84 + tris * 50) / 1048576;
   refs.estimate.innerHTML = `High-res: <b>${(tris / 1e6).toFixed(2)} M</b> triangles · shade STL ≈ <b>${mb.toFixed(0)} MB</b>` +
     (mb > 250 ? `<br><span class="bad">Very large file. Consider fewer segments or a larger step.</span>` : "");
@@ -1233,17 +1874,57 @@ const holderMat = new THREE.MeshStandardMaterial({ color: 0x3a3f47, roughness: 0
 const holder = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 40), holderMat);
 holder.rotation.x = Math.PI / 2;
 bulbGroup.add(glass, screwBase, holder);
+
+// harmonograph curve + cut box (computed on the main thread with the same code as the worker)
+const GEOM = new Function(document.getElementById("geom-src").textContent + "\nreturn { harmonoCurve, hgMap };")();
+const curveGroup = new THREE.Group(); scene.add(curveGroup);
+const curveMats = {
+  on: new THREE.LineBasicMaterial({ color: 0xf2a541 }),
+  off: new THREE.LineBasicMaterial({ color: 0x8a909a, transparent: true, opacity: 0.25 }),
+  box: new THREE.LineBasicMaterial({ color: 0x6fa8ff }),
+};
+function updateCurve() {
+  requestRender();
+  for (const c of [...curveGroup.children]) { c.geometry.dispose(); curveGroup.remove(c); }
+  if (!isHarmono()) return;
+  const G = params.harmono;
+  let hg;
+  try { hg = GEOM.harmonoCurve(G, hgSamples(G, 120, 4000, 40000)); } catch (e) { return; }
+  if (!hg.xf) return;
+  const on = [], off = [];
+  let prev = GEOM.hgMap(hg.xf, hg.raw[0], hg.raw[1], hg.raw[2]);
+  for (let i = 1; i < hg.n; i++) {
+    const cur = GEOM.hgMap(hg.xf, hg.raw[i * 4], hg.raw[i * 4 + 1], hg.raw[i * 4 + 2]);
+    const tgt = hg.sel[i] && hg.sel[i - 1] ? on : off;
+    tgt.push(prev[0], prev[1], prev[2], cur[0], cur[1], cur[2]);
+    prev = cur;
+  }
+  const lines = (arr, mat) => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.Float32BufferAttribute(arr, 3));
+    curveGroup.add(new THREE.LineSegments(g, mat));
+  };
+  lines(on, curveMats.on);
+  if (off.length) lines(off, curveMats.off);
+  const [LX, LY, LZ] = hg.limits, c = [];
+  for (let k = 0; k < 8; k++) c.push(GEOM.hgMap(hg.xf, LX[k & 1], LY[(k >> 1) & 1], LZ[(k >> 2) & 1]));
+  const E = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]], b = [];
+  for (const [p, q] of E) b.push(...c[p], ...c[q]);
+  lines(b, curveMats.box);
+}
 const bulbLight = new THREE.PointLight(0xffc77a, 0, 600, 1.5);
 bulbGroup.add(bulbLight);
 
 document.getElementById("cutaway").addEventListener("change", (e) => {
   shadeMat.clippingPlanes = e.target.checked ? [clipPlane] : [];
   shadeMat.needsUpdate = true;
+  requestRender();
 });
-document.getElementById("wire").addEventListener("change", (e) => { shadeMat.wireframe = e.target.checked; legMat.wireframe = e.target.checked; });
+document.getElementById("wire").addEventListener("change", (e) => { shadeMat.wireframe = e.target.checked; legMat.wireframe = e.target.checked; requestRender(); });
 document.getElementById("resetView").addEventListener("click", resetView);
 document.getElementById("ovMap").addEventListener("change", (e) => { view.overhangMap = e.target.checked; applyColors(); });
 document.getElementById("bulbChk").addEventListener("change", (e) => { view.bulb = e.target.checked; applyLayout(); });
+document.getElementById("curveChk").addEventListener("change", (e) => { view.curve = e.target.checked; applyLayout(); });
 document.querySelectorAll("#layoutSeg button").forEach(b => b.addEventListener("click", () => {
   view.layout = b.dataset.v;
   document.querySelectorAll("#layoutSeg button").forEach(x => x.classList.toggle("on", x === b));
@@ -1254,10 +1935,21 @@ function resize() {
   const w = viewEl.clientWidth, h = viewEl.clientHeight;
   renderer.setSize(w, h, false);
   camera.aspect = w / Math.max(1, h); camera.updateProjectionMatrix();
+  requestRender();
 }
 new ResizeObserver(resize).observe(viewEl);
 resize();
-renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+// draw only when something changed (big lattice meshes would otherwise keep the GPU busy)
+var frameQueued = false;   // var: resize() can run before this line
+function requestRender() { if (!frameQueued) { frameQueued = true; requestAnimationFrame(drawFrame); } }
+function drawFrame() {
+  frameQueued = false;
+  const moving = controls.update();          // true while damping is still settling
+  renderer.render(scene, camera);
+  if (moving) requestRender();
+}
+controls.addEventListener("change", requestRender);
+requestRender();
 
 let current = null;  // last mesh shown (preview or render)
 
@@ -1280,6 +1972,7 @@ function showResult(res) {
 }
 
 function applyColors() {
+  requestRender();
   const legend = document.getElementById("legend");
   legend.style.display = view.overhangMap ? "" : "none";
   document.getElementById("legLimit").textContent = params.print.overhang + "°";
@@ -1346,10 +2039,11 @@ function printLayout() {
 
 function assembledHeight() {
   const bt = effectiveBottom();
-  return params.height + (bt === "legged" ? params.legs.height : 0);
+  return effHeight() + (bt === "legged" ? params.legs.height : 0);
 }
 
 function applyLayout() {
+  requestRender();
   legGroup.clear();
   if (!current) return;
   const st = current.stats, bt = st.btype;
@@ -1357,6 +2051,12 @@ function applyLayout() {
   const printView = legged && view.layout === "print";
   const lift = legged && !printView ? params.legs.height : 0;
   shade.position.z = lift;
+  const showCurve = isHarmono() && view.curve && !printView;
+  curveGroup.visible = showCurve;
+  curveGroup.position.z = lift;
+  if (shadeMat.transparent !== showCurve) {
+    shadeMat.transparent = showCurve; shadeMat.opacity = showCurve ? 0.35 : 1; shadeMat.depthWrite = !showCurve; shadeMat.needsUpdate = true;
+  }
   if (legged) {
     if (printView) {
       for (const m of printLayout().legs) {
@@ -1390,7 +2090,7 @@ function fmt(v, d = 1) { return Number.isFinite(v) ? v.toFixed(d) : "–"; }
 function updateHUD(stats, isRender) {
   const [x0, y0, z0, x1, y1, z1] = stats.bbox;
   const W = x1 - x0, D = y1 - y0, Hh = z1 - z0;
-  const bt = stats.btype, spiral = params.printStyle === "spiral";
+  const bt = stats.btype, spiral = !!stats.spiral;
   let plateFits = W <= BUILD.x && D <= BUILD.y && Hh <= BUILD.z;
   let legsFit = true;
   if (bt === "legged" && current && current.leg) {
@@ -1398,6 +2098,7 @@ function updateHUD(stats, isRender) {
     if (bbox) legsFit = bbox.min.x >= -BUILD.x / 2 && bbox.max.x <= BUILD.x / 2 && bbox.min.y >= -BUILD.y / 2 && bbox.max.y <= BUILD.y / 2;
   }
   boxMat.color.set(plateFits ? 0x6b7380 : 0xff5050);
+  requestRender();
   const badge = document.getElementById("badge");
   badge.textContent = isRender ? "high-res" : "preview";
   badge.classList.toggle("hi", !!isRender);
@@ -1417,6 +2118,18 @@ function updateHUD(stats, isRender) {
   rows.push(["Max overhang", `<span class="${stats.maxOverhang > lim ? "bad" : "good"}">${fmt(stats.maxOverhang, 0)}°</span> (limit ${lim}°)`]);
   rows.push(["Surface over limit", `<span class="${stats.overPct > 0.05 ? "bad" : ""}">${fmt(stats.overPct, 1)} %</span>`]);
   if (Number.isFinite(stats.finest)) rows.push(["Finest detail", `<span class="${stats.finest < 1.5 ? "bad" : ""}">${fmt(stats.finest, 1)} mm</span> (${stats.finestName})`]);
+  const hgs = stats.hg;
+  if (hgs) {
+    grp("Harmonograph");
+    rows.push(["Curve samples kept", hgs.samples.toLocaleString("en-US")]);
+    rows.push(["Curve pieces", String(hgs.pieces)]);
+    if (hgs.lattice) {
+      rows.push(["Strand Ø", `<span class="${hgs.lattice.strand < 1.2 ? "bad" : ""}">${fmt(hgs.lattice.strand, 1)} mm</span>`]);
+      rows.push(["Lattice voxel", `${fmt(hgs.lattice.voxel, 2)} mm`]);
+      rows.push(["Separate parts", `<span class="${hgs.lattice.parts > 1 ? "bad" : "good"}">${hgs.lattice.parts}</span>`]);
+      if (hgs.lattice.removed) rows.push(["Floating pieces removed", String(hgs.lattice.removed)]);
+    }
+  }
   grp("Lamp");
   rows.push(["Bulb clearance", `<span class="${stats.bulbClear < params.lamp.clearance ? "bad" : "good"}">${fmt(stats.bulbClear)} mm</span>`]);
   if (bt !== "legged") rows.push(["Fitting clearance", `<span class="${stats.fitClear < 1 ? "bad" : "good"}">${fmt(stats.fitClear)} mm</span> / side`]);
@@ -1439,7 +2152,12 @@ function updateHUD(stats, isRender) {
   if (!spiral && !stats.usedClipper) warn.push("Offset library failed to load: wall uses a simple radial offset.");
   if (!spiral && stats.fallback) warn.push(`Wall too thick for ${stats.fallback} slice(s): a radial fallback was used there.`);
   if (!spiral && stats.minWall < 1.2) warn.push(`Wall below 1.2 mm (2 × nozzle) in places (${fmt(stats.minWall, 2)} mm).`);
-  if (stats.maxOverhang > lim + 0.5 && !params.print.autoLimit) warn.push(`Overhangs up to ${fmt(stats.maxOverhang, 0)}°: enable the overhang map, reduce amplitudes or turn on auto-limit.`);
+  if (hgs && hgs.lattice) {
+    if (hgs.lattice.parts > 1) warn.push(`The lattice has ${hgs.lattice.parts} separate parts standing on the bed. That prints, but they are not connected.`);
+    if (hgs.lattice.strand < 1.2) warn.push("Strands thinner than 1.2 mm (2 × nozzle) are fragile.");
+    if (+params.harmono.voxel > hgs.lattice.strand / 2 + 1e-6) warn.push("The render resolution is coarse for this strand thickness: strands may look faceted or break up. Choose a finer lattice resolution.");
+    if (stats.maxOverhang > lim + 0.5) warn.push("Inner strands overhang: print with (organic) supports.");
+  } else if (stats.maxOverhang > lim + 0.5 && !params.print.autoLimit) warn.push(`Overhangs up to ${fmt(stats.maxOverhang, 0)}°: enable the overhang map, reduce amplitudes or turn on auto-limit.`);
   if (params.print.autoLimit && stats.limited) warn.push(`Auto-limit reshaped ${stats.limited.toLocaleString("en-US")} points.`);
   if (stats.finest < 1.5) warn.push(`Pattern ${stats.finestName} has detail of ${fmt(stats.finest, 1)} mm: finer than a 0.6 mm nozzle can show well.`);
   if (stats.bulbClear < params.lamp.clearance) warn.push(`The shade comes within ${fmt(stats.bulbClear)} mm of the bulb (min ${params.lamp.clearance} mm).`);
@@ -1472,15 +2190,17 @@ previewWorker.onmessage = (e) => {
   else if (!rendered) {
     const first = !current;
     showResult(m); updateHUD(m.stats, false); busyEl.textContent = "";
-    if (first) resetView();
+    if (first || pendingResetView) { pendingResetView = false; resetView(); }
   }
   if (previewPending) { previewPending = false; requestPreview(); }
 };
 
 function previewQuality() {
   const maxN = Math.max(0, ...params.patterns.filter(p => p.on).map(p => (p.n || 0) + (p.delta || 0) + (p.m || 0)));
-  const N = Math.min(512, Math.max(160, Math.ceil(maxN * 10 / 8) * 8));
-  return { N, L: 120 };
+  const N = Math.min(512, Math.max(isHarmono() ? 240 : 160, Math.ceil(maxN * 10 / 8) * 8));
+  const Q = { N, L: 120 };
+  if (isHarmono()) { Q.hgSamples = hgSamples(params.harmono, 120, 4000, 40000); Q.voxel = previewVoxel(params.harmono); }
+  return Q;
 }
 
 function requestPreview() {
@@ -1541,7 +2261,9 @@ function download(blob, name) {
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
-const baseName = (P) => `sine-shade_${P.printStyle}_${Math.round(P.height)}mm`;
+const baseName = (P) => P.mode === "harmonograph"
+  ? `harmonograph-shade_${P.harmono.solid.replace("+", "-")}_${Math.round(P.harmono.sizeZ)}mm`
+  : `sine-shade_${P.printStyle}_${Math.round(P.height)}mm`;
 
 function transformed(positions, m) {
   const out = new Float32Array(positions.length), v = new THREE.Vector3();
@@ -1738,14 +2460,41 @@ function scadValue(v) {
   return String(+(+v).toFixed(4));
 }
 function exportSCAD() {
-  const P = params, B = P.bottom, Lg = P.legs;
+  const P = params, B = P.bottom, Lg = P.legs, G = P.harmono;
+  const hgm = isHarmono();
+  const hx = current && current.hgExport;
+  if (hgm && !hx) { alert("Wait until the preview has finished, then export again."); return; }
   const sockR = current && current.stats.sockets ? current.stats.sockets.r : (B.clampD / 2 + 20);
-  const pats = P.patterns.map(p => "  [" + Object.entries(p).map(([k, v]) => `["${k}", ${scadValue(v)}]`).join(", ") + "]").join(",\n");
+  const H = effHeight();
+  const scadPatterns = hgm && !G.applyPatterns ? [] : P.patterns;
+  let envTxt = "[]", strandsTxt = "[]", envNT = 1, envDZ = 1;
+  if (hgm) {
+    const e = hx.env, step = 2;
+    envNT = Math.floor(e.NT / step); envDZ = e.dz;
+    const rows = [];
+    for (let j = 0; j < e.NZ; j++) {
+      const r = [];
+      for (let i = 0; i < envNT; i++) r.push(+e.r[j * e.NT + i * step].toFixed(1));
+      rows.push("  [" + r.join(",") + "]");
+    }
+    envTxt = "[\n" + rows.join(",\n") + "\n]";
+    if (hx.strands.length) strandsTxt = "[\n" + hx.strands.map(pl => {
+      const pts = [];
+      for (let k = 0; k < pl.length; k += 3) pts.push(`[${+pl[k].toFixed(2)},${+pl[k + 1].toFixed(2)},${+pl[k + 2].toFixed(2)}]`);
+      return "  [" + pts.join(",") + "]";
+    }).join(",\n") + "\n]";
+  }
+  const chanR = G.channel ? Math.max(30, P.lamp.fittingD / 2) + P.lamp.clearance : 0;
+  // data must come before the code that uses it: OpenSCAD evaluates top-level assignments in order
+  const data = `// harmonograph data: outline radius table [z row][angle] and strand point lists\nENV = ${envTxt};\nSTRANDS = ${strandsTxt};\n`;
+  const pats = scadPatterns.map(p => "  [" + Object.entries(p).map(([k, v]) => `["${k}", ${scadValue(v)}]`).join(", ") + "]").join(",\n");
   const s = `// =====================================================================
 // Sine Lamp Studio — parametric OpenSCAD export
 // Generated ${new Date().toISOString().slice(0, 10)}. Units: mm, angles: degrees.
 // Same formulas as the web app. Differences: the wall uses a radial offset
 // (the app uses a true 2D offset) and the overhang auto-limit is not applied.
+// Harmonograph mode: the outline is stored as a radius table (ENV) and the
+// strands as point lists, because the curve maths itself is not re-run here.
 // Tip: use the "Manifold" backend (Preferences → Advanced) for fast renders.
 // =====================================================================
 
@@ -1755,17 +2504,17 @@ segments = 180;            // points around
 layers = 160;              // rows over the height
 
 /* [Print style] */
-print_style = ${scadValue(P.printStyle)};   // [normal, spiral]
+print_style = ${scadValue(effectiveSpiral() ? "spiral" : "normal")};   // [normal, spiral]
 
 /* [Vase shape] */
-height   = ${scadValue(P.height)};
+height   = ${scadValue(H)};
 r_bottom = ${scadValue(P.rBottom)};
 r_belly  = ${scadValue(P.rBelly)};
 belly_at = ${scadValue(P.bellyAt / 100)};   // fraction of the height
 r_neck   = ${scadValue(P.rNeck)};
 neck_at  = ${scadValue(P.neckAt / 100)};
 r_top    = ${scadValue(P.rTop)};
-conic    = ${scadValue(P.conic)};           // -1 narrower top .. +1 wider top
+conic    = ${scadValue(hgm ? 0 : P.conic)};           // -1 narrower top .. +1 wider top
 wall     = ${scadValue(P.wall)};
 
 /* [Bottom] */
@@ -1792,12 +2541,22 @@ leg_width  = ${scadValue(Math.max(Lg.width, Lg.thick + 2))};
 leg_thick  = ${scadValue(Lg.thick)};
 leg_tol    = ${scadValue(Lg.tol)};
 
+/* [Harmonograph] */
+use_table = ${hgm};              // true: the outline comes from the ENV table below
+solid     = ${scadValue(hgm ? G.solid : "outline")};   // [outline, outline+lattice, lattice]
+strand_d  = ${scadValue(G.strand)};
+strand_step = 1;                 // use every n-th strand point (higher = faster preview)
+channel_r = ${scadValue(hgm && G.solid !== "outline" ? chanR : 0)};   // free channel for bulb + fitting
+ENV_NT = ${envNT};                // angles in the table (360° / ENV_NT apart)
+ENV_DZ = ${envDZ};                // mm between table rows
+
 // Patterns: list of [key, value] pairs. Types: flutes, twist, interference,
 // beat, terraces (add ripples) and rose, superformula (reshape the section).
 patterns = [
 ${pats}
 ];
 
+${data}
 // ---------------------------------------------------------------------
 // helpers
 function pv(p, k, d = 0) = let(i = search([k], p)[0]) is_num(i) ? p[i][1] : d;
@@ -1847,8 +2606,12 @@ function add_term(k, th, u) = let(p = patterns[k], t = pv(p, "type"), e = env(pv
   t == "interference" ? A * wave(sh, n * a + ph) * sin(360 * pv(p, "m") * u + pv(p, "vphase")) :
   t == "beat" ? A * 0.5 * (wave(sh, n * a + ph) + wave(sh, (n + round(pv(p, "delta"))) * a + ph - 360 * pv(p, "drift") * u)) :
   t == "terraces" ? A * wave(sh, 360 * pv(p, "rings") * u + ph) : 0;
-function radius(th, u) = let(r0 = profile(u) * (1 + conic * (u - 0.5)))
-  max(3, r0 * vprod([for (k = [0:len(patterns) - 1]) mult_term(k, th, u)]) + vsum([for (k = [0:len(patterns) - 1]) add_term(k, th, u)]));
+function env_r(th, u) = let(z = min(len(ENV) - 1.0001, max(0, u * height / ENV_DZ)), j0 = floor(z), fz = z - j0,
+    a = ((th % 360) + 360) % 360 / 360 * ENV_NT, i0 = floor(a) % ENV_NT, i1 = (i0 + 1) % ENV_NT, fa = a - floor(a))
+  (ENV[j0][i0] * (1 - fa) + ENV[j0][i1] * fa) * (1 - fz) + (ENV[j0 + 1][i0] * (1 - fa) + ENV[j0 + 1][i1] * fa) * fz;
+function base_r(th, u) = use_table ? env_r(th, u) : profile(u) * (1 + conic * (u - 0.5));
+function radius(th, u) =
+  max(3, base_r(th, u) * vprod([for (k = [0:1:len(patterns) - 1]) mult_term(k, th, u)]) + vsum([for (k = [0:1:len(patterns) - 1]) add_term(k, th, u)]));
 
 // rows: uniform plus exact break points for the base features
 EPS = 0.15;
@@ -1857,7 +2620,7 @@ BPS = bottom == "ring" && print_style == "normal" ? [foot_h, foot_h + EPS] :
 ZS = qsort(concat([for (j = [0:layers]) let(z = height * j / layers) if (min(concat([for (b = BPS) abs(b - z)], [1])) >= 0.04) z], BPS));
 NZ = len(ZS);
 use_notch = notch && print_style == "normal" && bottom != "legged";
-RB0 = profile(0) * (1 - 0.5 * conic);
+RB0 = use_table ? vsum([for (a = [0:5:355]) env_r(a, 0)]) / 72 : profile(0) * (1 - 0.5 * conic);
 function notch_f(th) = !use_notch ? 0 : let(d = abs(((th - notch_angle + 540) % 360) - 180) * PI / 180 * RB0, hw = notch_w / 2)
   d < hw ? sqrt(1 - (d / hw) * (d / hw)) : 0;
 function zcol(z, th) = let(f = notch_f(th)) f * notch_h + z * (1 - f * notch_h / height);
@@ -1922,11 +2685,31 @@ module shade() {
   else shade_body();
 }
 
-if (part == "shade") shade();
+// harmonograph strands: chains of hulled spheres, clipped to 0..height, minus the bulb channel.
+// Slow with the old CGAL backend; use OpenSCAD 2024+ with Manifold, or raise strand_step.
+module strands() {
+  intersection() {
+    difference() {
+      union() for (s = STRANDS) for (k = [0:strand_step:len(s) - 1 - strand_step])
+        hull() { translate(s[k]) sphere(d = strand_d, $fn = 8); translate(s[k + strand_step]) sphere(d = strand_d, $fn = 8); }
+      if (channel_r > 0) translate([0, 0, -1]) cylinder(r = channel_r, h = height + 2, $fn = 96);
+    }
+    translate([-1000, -1000, 0]) cube([2000, 2000, height]);
+  }
+}
+module shade_all() {
+  if (solid == "lattice") {
+    strands();
+    if (bottom == "ring") intersection() { shade_body(); translate([-1000, -1000, -1]) cube([2000, 2000, foot_h + 1]); }
+  } else if (solid == "outline+lattice") union() { shade_body(); strands(); }
+  else shade();
+}
+
+if (part == "shade") shade_all();
 else if (part == "leg") translate([-socket_r, 0, leg_thick / 2]) rotate([90, 0, 0]) leg();
 else {
   legged = bottom == "legged" && print_style == "normal";
-  translate([0, 0, legged ? leg_height : 0]) shade();
+  translate([0, 0, legged ? leg_height : 0]) shade_all();
   if (legged) for (k = [0:leg_count - 1]) rotate(360 * k / leg_count) leg();
 }
 `;
@@ -1936,11 +2719,14 @@ else {
 // =====================================================================
 // Change handling
 // =====================================================================
+let pendingResetView = false;
 function changed() {
   invalidateRender();
   updateWallHint();
   updateEstimate();
   updateVisibility();
+  updateCurve();
+  applyLayout();
   persist();
   requestPreview();
 }
