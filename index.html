@@ -497,13 +497,16 @@ function harmonoCurve(G, n) {
   (G.y || []).forEach((o, k) => oscs.push({ key: "y" + (k + 1), axis: 1, o }));
   if (G.zMode === "sine") oscs.push({ key: "z", axis: 2, o: G.z });
   const lf = (G.lfos || []).filter(l => l.on && l.depth);
+  const zm = { rate: [], wobble: [] };   // Z = time: LFOs can change the rise speed or wobble the height
   for (const s of oscs) s.m = { amp: [], freq: [], phase: [], damp: [] };
   lf.forEach((l, li) => {
     const [key, prop] = String(l.target).split(".");
     const s = oscs.find(q => q.key === key);
     if (s && s.m[prop]) s.m[prop].push(li);
+    else if (key === "z" && G.zMode !== "sine" && zm[prop]) zm[prop].push(li);
   });
   const raw = new Float64Array(n * 4), acc = new Float64Array(oscs.length), lv = new Float64Array(lf.length);
+  let zt = 0;
   const msum = (list) => { let a = 0; for (let q = 0; q < list.length; q++) a += lv[list[q]]; return a; };
   for (let i = 0; i < n; i++) {
     const t = i * dt;
@@ -520,7 +523,11 @@ function harmonoCurve(G, n) {
       acc[si] += f * dt;
       if (s.axis === 0) x += val; else if (s.axis === 1) y += val; else z += val;
     }
-    if (G.zMode !== "sine") z = t;
+    if (G.zMode !== "sine") {
+      // rise speed × (1 ± depth), never backwards; wobble adds ± depth × 5 % of the duration
+      z = zt + 0.05 * T * msum(zm.wobble);
+      zt += Math.max(0, 1 + msum(zm.rate)) * dt;
+    }
     raw[i * 4] = x; raw[i * 4 + 1] = y; raw[i * 4 + 2] = z; raw[i * 4 + 3] = t;
   }
   // extent of the whole curve; the cut box is given in % of it
@@ -1707,6 +1714,7 @@ function buildHarmonoUI() {
   const props = [["amp", "amplitude"], ["freq", "frequency"], ["phase", "phase"], ["damp", "damping"]];
   for (const ax of ["x", "y"]) for (let k = 1; k <= 3; k++) for (const [p, t] of props) targets.push([`${ax}${k}.${p}`, `${ax.toUpperCase()}${k} ${t}`]);
   if (G.zMode === "sine") for (const [p, t] of props) targets.push([`z.${p}`, `Z ${t}`]);
+  else targets.push(["z.rate", "Z rise speed"], ["z.wobble", "Z wobble (height)"]);
   const lfoBox = el("div");
   G.lfos.forEach((l, k) => {
     const card = el("div", { class: "pattern" + (l.on ? "" : " off") });
@@ -1714,7 +1722,8 @@ function buildHarmonoUI() {
     c.checked = l.on;
     card.append(el("div", { class: "pattern-head" }, c, el("span", { class: "name" }, `LFO ${k + 1}`),
       el("button", { class: "btn small", type: "button", title: "Remove", onclick: () => { G.lfos.splice(k, 1); buildHarmonoUI(); changed(); } }, "✕")),
-      selectRow(l, "target", "Modulates", targets),
+      selectRow(l, "target", "Modulates", targets, () => buildHarmonoUI()),
+      targets.some(([v]) => v === l.target) ? "" : el("div", { class: "hint" }, "This target isn't available in the current Z mode, so the LFO has no effect. Pick another target."),
       slider(l, "freq", "LFO frequency", 0, 3, 0.001, "Hz"),
       slider(l, "phase", "LFO phase", 0, 360, 1, "°"),
       slider(l, "depth", "Depth", -1, 1, 0.01, "", { note: "±100 % · phase ±180°" }));
@@ -1724,7 +1733,8 @@ function buildHarmonoUI() {
   box.append(section("Harmonograph · modulation", G.lfos.length > 0, lfoBox,
     el("div", { class: "btn-row" }, el("button", { class: "btn small", type: "button", disabled: G.lfos.length >= 6,
       onclick: () => { G.lfos.push(clone(LFO_TEMPLATE)); buildHarmonoUI(); changed(); } }, "+ Add LFO")),
-    hint("An LFO is a slow sine that changes an oscillator setting over time: amplitude, frequency and damping by ± depth × 100 %, phase by ± depth × 180°.")));
+    hint("An LFO is a slow sine that changes an oscillator setting over time: amplitude, frequency and damping by ± depth × 100 %, phase by ± depth × 180°. ",
+      "With Z = time: ", el("b", {}, "rise speed"), " by ± depth × 100 % (loops bunch up or spread out), ", el("b", {}, "wobble"), " moves the height up and down by ± depth × 5 % of the duration.")));
 
   box.append(section("Harmonograph · section", true,
     slider(G, "tFrom", "Time from", 0, 100, 0.5, "%"),
